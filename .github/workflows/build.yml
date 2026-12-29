@@ -1,13 +1,25 @@
+# Build APK (Unity 2018.4.27f1, Android ARMv7)
+#
+# Required repository secrets (Settings -> Secrets and variables -> Actions):
+#   UNITY_EMAIL    - Unity ID e-mail (plain Unity ID, not a Google/Apple login)
+#   UNITY_PASSWORD - Unity ID password (account must have 2FA disabled)
+# Optional:
+#   UNITY_SERIAL   - only if the account has a Pro/Plus serial
+
 name: Build APK
+
 on:
   workflow_dispatch:
   push:
     paths: [.github/workflows/build.yml, 'parts/**']
+
 permissions:
   contents: read
+
 concurrency:
   group: unity-license
   cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -23,7 +35,14 @@ jobs:
           UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
         run: |
-          [ -n "$UNITY_EMAIL" ] && [ -n "$UNITY_PASSWORD" ] || { echo "Add secrets UNITY_EMAIL and UNITY_PASSWORD"; exit 1; }
+          [ -n "$UNITY_EMAIL" ] && [ -n "$UNITY_PASSWORD" ] || {
+            echo "Add secrets UNITY_EMAIL and UNITY_PASSWORD:"
+            echo "  https://github.com/$GITHUB_REPOSITORY/settings/secrets/actions"
+            echo "The Unity account must be a plain Unity ID (e-mail + password, no"
+            echo "Google/Apple social login) with 2FA disabled - headless activation"
+            echo "cannot answer a 2FA or new-device challenge."
+            exit 1
+          }
           n=$(ls parts/*.zip 2>/dev/null | wc -l)
           echo "ZIP files: $n"
           [ "$n" -eq 17 ] || { echo "Need 17 ZIP files in parts/"; exit 1; }
@@ -64,7 +83,16 @@ jobs:
                   PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARMv7;
 
                   var scenes = EditorBuildSettings.scenes.Where(s => s.enabled).Select(s => s.path).ToArray();
+                  if (scenes.Length == 0)
+                  {
+                      UnityEngine.Debug.LogError("No enabled scenes in Build Settings - nothing to build.");
+                      EditorApplication.Exit(2);
+                      return;
+                  }
+                  Console.WriteLine("Building " + scenes.Length + " scene(s): " + string.Join(", ", scenes));
+
                   var report = BuildPipeline.BuildPlayer(scenes, "/work/out/GrannyMod.apk", BuildTarget.Android, BuildOptions.None);
+                  Console.WriteLine("Build result: " + report.summary.result + ", errors: " + report.summary.totalErrors);
                   EditorApplication.Exit(report.summary.result == BuildResult.Succeeded ? 0 : 1);
               }
           }
@@ -73,49 +101,156 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: prepared/Library
-          key: unity2018-${{ github.run_id }}
-          restore-keys: unity2018-
+          key: unity2018-lib-v1-${{ hashFiles('parts/**') }}
+          restore-keys: |
+            unity2018-lib-v1-
+            unity2018-
 
       - name: Build APK
         env:
           UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+          UNITY_SERIAL: ${{ secrets.UNITY_SERIAL }}
         run: |
           set -euo pipefail
           IMAGE=""
-          for t in ubuntu-2018.4.27f1-android-3 ubuntu-2018.4.27f1-android-2 ubuntu-2018.4.27f1-android-1 2018.4.27f1-android; do
-            if docker pull -q "unityci/editor:$t"; then IMAGE="unityci/editor:$t"; break; fi
+          for t in ubuntu-2018.4.27f1-android-3 ubuntu-2018.4.27f1-android-2 ubuntu-2018.4.27f1-android-1 ubuntu-2018.4.27f1-android-3.2.2 2018.4.27f1-android-3; do
+            if docker pull -q "unityci/editor:$t" >/dev/null 2>&1; then IMAGE="unityci/editor:$t"; break; fi
           done
           [ -n "$IMAGE" ] || { echo "NO IMAGE for Unity 2018.4.27f1"; exit 1; }
           echo "IMAGE: $IMAGE"
 
-          # If the old image has no licensing client, borrow it from a Unity 6 image
-          mkdir client
-          if ! docker run --rm "$IMAGE" sh -c 'find /opt/unity -name Unity.Licensing.Client | grep -q .'; then
+          # Unity 2018.4 ships no licensing client at all. Copy one from a Unity 6
+          # image to use as a FALLBACK activation path. The primary path for an
+          # editor this old is signing in via the editor itself (see unity.sh).
+          mkdir -p client
+          if ! docker run --rm "$IMAGE" sh -c 'find /opt/unity -name Unity.Licensing.Client 2>/dev/null | grep -q .'; then
             echo "Old image has no licensing client, copying from Unity 6"
             NEW=unityci/editor:ubuntu-6000.5.5f1-android-3
-            docker pull -q $NEW
-            id=$(docker create $NEW)
-            docker cp "$id:/opt/unity/Editor/Data/Resources/Licensing/Client/." client/
-            docker rm "$id" >/dev/null
-            docker rmi $NEW >/dev/null
+            if docker pull -q "$NEW" >/dev/null 2>&1; then
+              id=$(docker create "$NEW")
+              docker cp "$id:/opt/unity/Editor/Data/Resources/Licensing/Client/." client/ || echo "WARN: could not copy licensing client"
+              docker rm "$id" >/dev/null
+              docker rmi "$NEW" >/dev/null || true
+            else
+              echo "WARN: could not pull $NEW - fallback activation will be unavailable"
+            fi
           fi
 
           cat > unity.sh <<'SH'
+          #!/usr/bin/env bash
+          set -uo pipefail
           export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
-          CLIENT=/work/client/Unity.Licensing.Client
-          [ -x "$CLIENT" ] || CLIENT=$(find /opt/unity -name Unity.Licensing.Client | head -n 1)
-          "$CLIENT" --activate-all --include-personal --username "$UNITY_EMAIL" --password "$UNITY_PASSWORD" || { echo "ACTIVATION FAILED"; exit 1; }
-          trap '"$CLIENT" --return-ulf || true; "$CLIENT" --deactivate-all --username "$UNITY_EMAIL" --password "$UNITY_PASSWORD" || true' EXIT
-          ls /root/.local/share/unity3d/Unity/*.ulf 2>/dev/null || echo "NOTE: no .ulf file after activation"
+
+          LIC_DIR=/root/.local/share/unity3d/Unity
+          MAX=5
+          TRANSIENT='TimeoutPolicy did not complete|Access token is unavailable|entitlement groups and 0 free entitlements|License activation has failed|No valid Unity Editor license found|License is not active'
+
+          ulf_ready() { compgen -G "$LIC_DIR/*.ulf" > /dev/null; }
+
+          find_client() {
+            CLIENT=/work/client/Unity.Licensing.Client
+            [ -x "$CLIENT" ] || CLIENT=$(find /opt/unity -name Unity.Licensing.Client -type f 2>/dev/null | head -n 1)
+            [ -n "${CLIENT:-}" ] && [ -x "$CLIENT" ]
+          }
+
+          return_license() {
+            echo "== Returning Unity license =="
+            timeout 120 unity-editor -batchmode -nographics -quit -logFile /dev/stdout \
+              -returnlicense -username "$UNITY_EMAIL" -password "$UNITY_PASSWORD" || true
+            if find_client; then
+              timeout 120 "$CLIENT" --return-ulf || true
+            fi
+          }
+          trap return_license EXIT
+
+          mkdir -p /root/activate && cd /root/activate
+
+          # ---- Path 1: sign-in through the editor itself (native way for 2018.4) ----
+          if ! ulf_ready; then
+            echo "== Activation: editor sign-in (primary for Unity 2018.4) =="
+            SERIAL_ARGS=()
+            if [ -n "${UNITY_SERIAL:-}" ]; then
+              echo "UNITY_SERIAL is set - activating with the serial"
+              SERIAL_ARGS=(-serial "$UNITY_SERIAL")
+            fi
+            for i in $(seq 1 $MAX); do
+              rm -f /tmp/act.log
+              timeout 600 unity-editor -batchmode -nographics -quit -logFile /dev/stdout \
+                "${SERIAL_ARGS[@]}" -username "$UNITY_EMAIL" -password "$UNITY_PASSWORD" 2>&1 | tee /tmp/act.log || true
+              ulf_ready && break
+              if [ "$i" -lt "$MAX" ] && grep -qE "$TRANSIENT" /tmp/act.log 2>/dev/null; then
+                echo "Transient Unity licensing error, retry $i/$MAX in 20s..."
+                sleep 20
+                continue
+              fi
+              break
+            done
+          fi
+
+          # ---- Path 2 (fallback): modern licensing client from the Unity 6 image ----
+          if ! ulf_ready && find_client; then
+            echo "== Fallback: activation via modern licensing client =="
+            if "$CLIENT" --help 2>&1 | grep -q -- '--include-personal'; then
+              FLAGS="--activate-all --include-personal"
+            else
+              FLAGS="--activate-all"
+            fi
+            for i in $(seq 1 $MAX); do
+              rm -f /tmp/act.log
+              timeout 300 "$CLIENT" $FLAGS --username "$UNITY_EMAIL" --password "$UNITY_PASSWORD" 2>&1 | tee /tmp/act.log || true
+              ulf_ready && break
+              if grep -qF 'ASSIGN_SEAT' /tmp/act.log 2>/dev/null; then
+                echo "Seat assigned but license file not written (known Unity flake), retry $i/$MAX..."
+                sleep 20
+                continue
+              fi
+              if [ "$i" -lt "$MAX" ] && grep -qE "$TRANSIENT" /tmp/act.log 2>/dev/null; then
+                echo "Transient Unity licensing error, retry $i/$MAX in 20s..."
+                sleep 20
+                continue
+              fi
+              break
+            done
+          fi
+
+          if ! ulf_ready; then
+            echo "================ ACTIVATION FAILED ================"
+            echo "No license file found in $LIC_DIR after both activation paths."
+            echo "Diagnostics:"
+            if grep -qiE 'no (available )?seats|seat is not available|LICENSE_LIMIT|maximum number of' /tmp/act.log 2>/dev/null; then
+              echo "  * No free Personal seats on this account - check https://id.unity.com"
+              echo "    (a cancelled or crashed previous run can keep its seat)."
+            fi
+            if grep -qiE 'two.?factor|2fa|verification code|verify your|authenticator|unauthorized|invalid (username|password|credentials)' /tmp/act.log 2>/dev/null; then
+              echo "  * Credentials rejected / 2FA / new-device check: use a plain Unity ID"
+              echo "    (e-mail + password, no Google/Apple login), disable 2FA, and check the"
+              echo "    account mailbox for a device-confirmation e-mail from Unity."
+            fi
+            if grep -qiE 'No license activation found for this computer|No ULF license found' /tmp/act.log 2>/dev/null; then
+              echo "  * Unity granted no seat for this editor version - rerun the job;"
+              echo "    activation on editors this old is known to be intermittent."
+            fi
+            echo "Last activation attempt (tail):"
+            tail -n 40 /tmp/act.log 2>/dev/null || true
+            exit 1
+          fi
+
+          echo "License OK: $(ls "$LIC_DIR"/*.ulf)"
+
+          echo "== Building APK =="
           unity-editor -batchmode -nographics -quit -logFile /dev/stdout \
             -projectPath /work/prepared -buildTarget Android -executeMethod CiBuild.Android
+          STATUS=$?
+          echo "Unity build exit code: $STATUS"
+          exit "$STATUS"
           SH
-          docker run --rm -e UNITY_EMAIL -e UNITY_PASSWORD -v "$PWD:/work" "$IMAGE" bash /work/unity.sh 2>&1 | tee out/unity.log
+
+          docker run --rm -e UNITY_EMAIL -e UNITY_PASSWORD -e UNITY_SERIAL -v "$PWD:/work" "$IMAGE" bash /work/unity.sh 2>&1 | tee out/unity.log
 
       - name: Show errors
         if: failure()
-        run: grep -nE "error CS|ACTIVATION|NO IMAGE|No valid Unity|BuildFailedException|Error building" out/unity.log | head -n 60 || true
+        run: grep -nE "error CS|ACTIVATION FAILED|NO IMAGE|No valid Unity|BuildFailedException|Error building|No seat|No license activation|BUILD FAILED" out/unity.log | head -n 80 || true
 
       - name: Unlock files
         if: always()
@@ -123,9 +258,10 @@ jobs:
 
       - uses: actions/cache/save@v4
         if: always()
+        continue-on-error: true
         with:
           path: prepared/Library
-          key: unity2018-${{ github.run_id }}
+          key: unity2018-lib-v1-${{ hashFiles('parts/**') }}
 
       - uses: actions/upload-artifact@v4
         if: always()
