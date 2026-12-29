@@ -1,4 +1,5 @@
 name: Build APK
+# Unity 6 version
 on:
   workflow_dispatch:
   push:
@@ -42,47 +43,198 @@ jobs:
           root=$(dirname "$(dirname "$v")")
           for d in Scripts Scripts/Mods; do [ -d "$root/Assets/$d" ] || { echo "MISSING Assets/$d - upload scripts_1.zip"; exit 1; }; done
           mv "$root" prepared
-          rm -f prepared/Assets/Plugins/Android/libs/armeabi-v7a/libmono.so{,.meta}
-          rm -rf prepared/Assets/Editor
-          mkdir -p prepared/Assets/Editor out
+          # old DLLs and native libraries are not usable in Unity 6
+          rm -rf prepared/Assets/Plugins prepared/Assets/Plugins.meta prepared/Assets/Editor prepared/Packages/packages-lock.json
+          mkdir -p prepared/Assets/Editor prepared/Assets/Compat out
+          cat > prepared/Packages/manifest.json <<'JSON'
+          {
+            "dependencies": {
+              "com.unity.ugui": "2.0.0",
+              "com.unity.modules.ai": "1.0.0",
+              "com.unity.modules.animation": "1.0.0",
+              "com.unity.modules.assetbundle": "1.0.0",
+              "com.unity.modules.audio": "1.0.0",
+              "com.unity.modules.cloth": "1.0.0",
+              "com.unity.modules.director": "1.0.0",
+              "com.unity.modules.imageconversion": "1.0.0",
+              "com.unity.modules.imgui": "1.0.0",
+              "com.unity.modules.jsonserialize": "1.0.0",
+              "com.unity.modules.particlesystem": "1.0.0",
+              "com.unity.modules.physics": "1.0.0",
+              "com.unity.modules.physics2d": "1.0.0",
+              "com.unity.modules.screencapture": "1.0.0",
+              "com.unity.modules.terrain": "1.0.0",
+              "com.unity.modules.terrainphysics": "1.0.0",
+              "com.unity.modules.tilemap": "1.0.0",
+              "com.unity.modules.ui": "1.0.0",
+              "com.unity.modules.uielements": "1.0.0",
+              "com.unity.modules.umbra": "1.0.0",
+              "com.unity.modules.unitywebrequest": "1.0.0",
+              "com.unity.modules.unitywebrequestassetbundle": "1.0.0",
+              "com.unity.modules.unitywebrequestaudio": "1.0.0",
+              "com.unity.modules.unitywebrequesttexture": "1.0.0",
+              "com.unity.modules.unitywebrequestwww": "1.0.0",
+              "com.unity.modules.vehicles": "1.0.0",
+              "com.unity.modules.video": "1.0.0",
+              "com.unity.modules.vr": "1.0.0",
+              "com.unity.modules.wind": "1.0.0",
+              "com.unity.modules.xr": "1.0.0"
+            }
+          }
+          JSON
+          cat > prepared/Assets/Compat/GUITexture.cs <<'CS'
+          using UnityEngine;
+          
+          public class GUITexture : MonoBehaviour
+          {
+              [SerializeField] Texture m_Texture;
+              [SerializeField] Color m_Color = new Color(0.5f, 0.5f, 0.5f, 0.5f);
+              [SerializeField] Rect m_PixelInset;
+          
+              public Texture texture { get { return m_Texture; } set { m_Texture = value; } }
+              public Color color { get { return m_Color; } set { m_Color = value; } }
+              public Rect pixelInset { get { return m_PixelInset; } set { m_PixelInset = value; } }
+          
+              // Same coordinates as the old component: origin is bottom-left
+              Rect ScreenArea()
+              {
+                  var p = transform.position;
+                  var s = transform.localScale;
+                  var r = new Rect(p.x * Screen.width + m_PixelInset.x, p.y * Screen.height + m_PixelInset.y,
+                      m_PixelInset.width + s.x * Screen.width, m_PixelInset.height + s.y * Screen.height);
+                  return Rect.MinMaxRect(Mathf.Min(r.xMin, r.xMax), Mathf.Min(r.yMin, r.yMax),
+                      Mathf.Max(r.xMin, r.xMax), Mathf.Max(r.yMin, r.yMax));
+              }
+          
+              public bool HitTest(Vector2 screenPoint) { return ScreenArea().Contains(screenPoint); }
+          
+              void OnGUI()
+              {
+                  if (!m_Texture || Event.current.type != EventType.Repaint) return;
+                  var r = ScreenArea();
+                  r.y = Screen.height - r.y - r.height;
+                  var before = GUI.color;
+                  GUI.depth = -Mathf.RoundToInt(transform.position.z * 100f);
+                  GUI.color = m_Color * 2f;
+                  GUI.DrawTexture(r, m_Texture, ScaleMode.StretchToFill, true);
+                  GUI.color = before;
+              }
+          }
+          CS
+          cat > prepared/Assets/Compat/GUITexture.cs.meta <<'META'
+          fileFormatVersion: 2
+          guid: a1b2c3d4e5f60718293a4b5c6d7e8f01
+          META
+          cat > prepared/Assets/Compat/GUIText.cs <<'CS'
+          using UnityEngine;
+          
+          public class GUIText : MonoBehaviour
+          {
+              [SerializeField] string m_Text = "";
+              [SerializeField] TextAnchor m_Anchor;
+              [SerializeField] Vector2 m_PixelOffset;
+              [SerializeField] int m_FontSize;
+              [SerializeField] Color m_Color = Color.white;
+              [SerializeField] Font m_Font;
+              GUIStyle style;
+          
+              public string text { get { return m_Text; } set { m_Text = value; } }
+              public Color color { get { return m_Color; } set { m_Color = value; } }
+          
+              void OnGUI()
+              {
+                  if (string.IsNullOrEmpty(m_Text)) return;
+                  if (style == null) style = new GUIStyle(GUI.skin.label) { wordWrap = false };
+                  if (m_Font) style.font = m_Font;
+                  style.fontSize = m_FontSize > 0 ? m_FontSize : Mathf.Max(14, Screen.height / 30);
+                  style.normal.textColor = m_Color;
+                  var size = style.CalcSize(new GUIContent(m_Text));
+                  var p = transform.position;
+                  float x = p.x * Screen.width + m_PixelOffset.x - size.x * 0.5f * ((int)m_Anchor % 3);
+                  float y = Screen.height - (p.y * Screen.height + m_PixelOffset.y) - size.y * 0.5f * ((int)m_Anchor / 3);
+                  GUI.Label(new Rect(x, y, size.x, size.y), m_Text, style);
+              }
+          }
+          CS
+          cat > prepared/Assets/Compat/GUIText.cs.meta <<'META'
+          fileFormatVersion: 2
+          guid: a1b2c3d4e5f60718293a4b5c6d7e8f02
+          META
+          cat > prepared/Assets/Compat/Stubs.cs <<'CS'
+          namespace UnityEngine.Advertisements { internal static class CompatStub { } }
+          namespace UnityEngine.Purchasing { internal static class CompatStub { } }
+          namespace UnityEngine.Purchasing.Extension { internal static class CompatStub { } }
+          namespace UnityEngine.Purchasing.Security { internal static class CompatStub { } }
+          namespace UnityEngine.Store { internal static class CompatStub { } }
+          CS
           cat > prepared/Assets/Editor/CiBuild.cs <<'CS'
           using System;
           using System.Linq;
           using UnityEditor;
+          using UnityEditor.Build;
           using UnityEditor.Build.Reporting;
-
+          
           public static class CiBuild
           {
-              static void Pref(string key, string env, string fallback)
-              {
-                  var v = Environment.GetEnvironmentVariable(env);
-                  EditorPrefs.SetString(key, string.IsNullOrEmpty(v) ? fallback : v);
-              }
-
               public static void Android()
               {
-                  var root = EditorApplication.applicationContentsPath + "/PlaybackEngines/AndroidPlayer";
-                  Pref("AndroidSdkRoot", "ANDROID_SDK_ROOT", root + "/SDK");
-                  Pref("JdkPath", "JAVA_HOME", root + "/Tools/OpenJDK/Linux");
-                  Pref("AndroidNdkRoot", "ANDROID_NDK_HOME", root + "/NDK");
-
-                  PlayerSettings.SetApplicationIdentifier(BuildTargetGroup.Android, "com.maxqq.grannymodedition");
+                  var target = NamedBuildTarget.Android;
+                  PlayerSettings.SetApplicationIdentifier(target, "com.maxqq.grannymodedition");
                   PlayerSettings.productName = "Granny Mod Edition";
-                  PlayerSettings.SetScriptingBackend(BuildTargetGroup.Android, ScriptingImplementation.Mono2x);
-                  PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARMv7;
-
+                  PlayerSettings.SetScriptingBackend(target, ScriptingImplementation.IL2CPP);
+                  PlayerSettings.SetManagedStrippingLevel(target, ManagedStrippingLevel.Minimal);
+                  PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARMv7 | AndroidArchitecture.ARM64;
+          
                   var scenes = EditorBuildSettings.scenes.Where(s => s.enabled).Select(s => s.path).ToArray();
                   var report = BuildPipeline.BuildPlayer(scenes, "/work/out/GrannyMod.apk", BuildTarget.Android, BuildOptions.None);
+                  Console.WriteLine("Build result: " + report.summary.result);
                   EditorApplication.Exit(report.summary.result == BuildResult.Succeeded ? 0 : 1);
               }
           }
           CS
+          cat > convert.py <<'PY'
+          import glob, re
+          GUIDS = {'131': 'a1b2c3d4e5f60718293a4b5c6d7e8f01', '132': 'a1b2c3d4e5f60718293a4b5c6d7e8f02'}
+          files = [f for e in ('unity', 'prefab') for f in glob.glob('prepared/Assets/**/*.' + e, recursive=True)]
+          total = 0
+          for path in files:
+              data = open(path, 'rb').read()
+              if not data.startswith(b'%YAML'):
+                  continue
+              parts = re.split(r'(?m)^(?=--- !u!)', data.decode('utf-8', 'surrogateescape'))
+              nl = '\r\n' if b'\r\n' in data else '\n'
+              out, layers, changed = [], [], 0
+              for p in parts:
+                  m = re.match(r'--- !u!(\d+) &(-?\d+)', p)
+                  kind = m.group(1) if m else None
+                  if kind == '92':
+                      layers.append(m.group(2))
+                      continue
+                  if kind in GUIDS:
+                      p = p.replace('--- !u!' + kind + ' ', '--- !u!114 ', 1)
+                      p = re.sub(r'(?m)^GUI(Texture|Text):', 'MonoBehaviour:', p, count=1)
+                      add = ['  m_EditorHideFlags: 0',
+                             '  m_Script: {fileID: 11500000, guid: %s, type: 3}' % GUIDS[kind],
+                             '  m_Name: ', '  m_EditorClassIdentifier: ']
+                      p = re.sub(r'(?m)^(  m_Enabled: \d+)', lambda g: g.group(1) + nl + nl.join(add), p, count=1)
+                      changed += 1
+                  out.append(p)
+              text = ''.join(out)
+              for i in layers:
+                  text = re.sub(r'(?m)^  - component: \{fileID: %s\}\r?\n' % i, '', text)
+              if changed or layers:
+                  open(path, 'wb').write(text.encode('utf-8', 'surrogateescape'))
+                  print(path, 'converted:', changed, 'GUILayer removed:', len(layers))
+              total += changed
+          print('Old GUI elements converted:', total)
+          PY
+          python3 convert.py
 
       - uses: actions/cache/restore@v4
         with:
           path: prepared/Library
-          key: unity2018-${{ github.run_id }}
-          restore-keys: unity2018-
+          key: unity6-${{ github.run_id }}
+          restore-keys: unity6-
 
       - name: Build APK
         env:
@@ -90,45 +242,19 @@ jobs:
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
         run: |
           set -euo pipefail
-          IMAGE=""
-          for t in ubuntu-2018.4.27f1-android-3 ubuntu-2018.4.27f1-android-2 ubuntu-2018.4.27f1-android-1 2018.4.27f1-android; do
-            if docker pull -q "unityci/editor:$t"; then IMAGE="unityci/editor:$t"; break; fi
-          done
-          [ -n "$IMAGE" ] || { echo "NO IMAGE for Unity 2018.4.27f1"; exit 1; }
-          echo "IMAGE: $IMAGE"
-
-          # If the old image has no licensing client, borrow it from a Unity 6 image
-          mkdir client
-          if ! docker run --rm "$IMAGE" sh -c 'find /opt/unity -name Unity.Licensing.Client | grep -q .'; then
-            echo "Old image has no licensing client, copying from Unity 6"
-            NEW=unityci/editor:ubuntu-6000.5.5f1-android-3
-            docker pull -q $NEW
-            id=$(docker create $NEW)
-            docker cp "$id:/opt/unity/Editor/Data/Resources/Licensing/Client/." client/
-            docker rm "$id" >/dev/null
-            docker rmi $NEW >/dev/null
-          fi
-
           cat > unity.sh <<'SH'
-          export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
-          CLIENT=/work/client/Unity.Licensing.Client
-          [ -x "$CLIENT" ] || CLIENT=$(find /opt/unity -name Unity.Licensing.Client | head -n 1)
-          ready() { compgen -G "/root/.local/share/unity3d/Unity/*.ulf" >/dev/null; }
-          trap 'unity-editor -batchmode -nographics -quit -logFile /dev/stdout -returnlicense -username "$UNITY_EMAIL" -password "$UNITY_PASSWORD" || true; [ -x "$CLIENT" ] && "$CLIENT" --return-ulf || true' EXIT
-          mkdir -p /root/activate && cd /root/activate
-          unity-editor -batchmode -nographics -quit -logFile /dev/stdout -username "$UNITY_EMAIL" -password "$UNITY_PASSWORD" || true
-          if ! ready && [ -x "$CLIENT" ]; then
-            "$CLIENT" --activate-all --include-personal --username "$UNITY_EMAIL" --password "$UNITY_PASSWORD" || true
-          fi
-          ready || { echo "ACTIVATION FAILED"; exit 1; }
-          unity-editor -batchmode -nographics -quit -logFile /dev/stdout \
+          CLIENT=/opt/unity/Editor/Data/Resources/Licensing/Client/Unity.Licensing.Client
+          "$CLIENT" --activate-all --include-personal --username "$UNITY_EMAIL" --password "$UNITY_PASSWORD" || { echo "ACTIVATION FAILED"; exit 1; }
+          trap '"$CLIENT" --deactivate-all --username "$UNITY_EMAIL" --password "$UNITY_PASSWORD" || true' EXIT
+          unity-editor -batchmode -nographics -quit -accept-apiupdate -logFile /dev/stdout \
             -projectPath /work/prepared -buildTarget Android -executeMethod CiBuild.Android
           SH
-          docker run --rm -e UNITY_EMAIL -e UNITY_PASSWORD -v "$PWD:/work" "$IMAGE" bash /work/unity.sh 2>&1 | tee out/unity.log
+          docker run --rm -e UNITY_EMAIL -e UNITY_PASSWORD -v "$PWD:/work" unityci/editor:ubuntu-6000.5.5f1-android-3 bash /work/unity.sh 2>&1 | tee out/unity.log
 
       - name: Show errors
         if: failure()
-        run: grep -nE "PROJECT NOT FOUND|MISSING|error CS|ACTIVATION|NO IMAGE|No valid Unity|BuildFailedException|Error building" out/unity.log | head -n 60 || true
+        run: |
+          grep -nE "error CS|ACTIVATION FAILED|BuildFailedException|Error building|FAILURE:|What went wrong|error:" out/unity.log | head -n 100 || true
 
       - name: Unlock files
         if: always()
@@ -138,7 +264,7 @@ jobs:
         if: always()
         with:
           path: prepared/Library
-          key: unity2018-${{ github.run_id }}
+          key: unity6-${{ github.run_id }}
 
       - uses: actions/upload-artifact@v4
         if: always()
