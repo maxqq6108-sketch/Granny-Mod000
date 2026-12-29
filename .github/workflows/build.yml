@@ -1,1 +1,142 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/build.yml, 'parts/**']
+permissions:
+  contents: read
+concurrency:
+  group: unity-license
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
 
+      - uses: actions/checkout@v4
+
+      - name: Check secrets and ZIP files
+        env:
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        run: |
+          [ -n "$UNITY_EMAIL" ] && [ -n "$UNITY_PASSWORD" ] || { echo "Add secrets UNITY_EMAIL and UNITY_PASSWORD"; exit 1; }
+          n=$(ls parts/*.zip 2>/dev/null | wc -l)
+          echo "ZIP files: $n"
+          [ "$n" -eq 17 ] || { echo "Need 17 ZIP files in parts/"; exit 1; }
+
+      - name: Unpack and fix project
+        run: |
+          set -euo pipefail
+          mkdir tmp
+          for f in parts/*.zip; do unzip -qo "$f" -d tmp; done
+          mv "tmp/Granny - Source" prepared
+          rm -f prepared/Assets/Plugins/Android/libs/armeabi-v7a/libmono.so{,.meta}
+          rm -rf prepared/Assets/Editor
+          mkdir -p prepared/Assets/Editor out
+          cat > prepared/Assets/Editor/CiBuild.cs <<'CS'
+          using System;
+          using System.Linq;
+          using UnityEditor;
+          using UnityEditor.Build.Reporting;
+
+          public static class CiBuild
+          {
+              static void Pref(string key, string env, string fallback)
+              {
+                  var v = Environment.GetEnvironmentVariable(env);
+                  EditorPrefs.SetString(key, string.IsNullOrEmpty(v) ? fallback : v);
+              }
+
+              public static void Android()
+              {
+                  var root = EditorApplication.applicationContentsPath + "/PlaybackEngines/AndroidPlayer";
+                  Pref("AndroidSdkRoot", "ANDROID_SDK_ROOT", root + "/SDK");
+                  Pref("JdkPath", "JAVA_HOME", root + "/Tools/OpenJDK/Linux");
+                  Pref("AndroidNdkRoot", "ANDROID_NDK_HOME", root + "/NDK");
+
+                  PlayerSettings.SetApplicationIdentifier(BuildTargetGroup.Android, "com.maxqq.grannymodedition");
+                  PlayerSettings.productName = "Granny Mod Edition";
+                  PlayerSettings.SetScriptingBackend(BuildTargetGroup.Android, ScriptingImplementation.Mono2x);
+                  PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARMv7;
+
+                  var scenes = EditorBuildSettings.scenes.Where(s => s.enabled).Select(s => s.path).ToArray();
+                  var report = BuildPipeline.BuildPlayer(scenes, "/work/out/GrannyMod.apk", BuildTarget.Android, BuildOptions.None);
+                  EditorApplication.Exit(report.summary.result == BuildResult.Succeeded ? 0 : 1);
+              }
+          }
+          CS
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: prepared/Library
+          key: unity2018-${{ github.run_id }}
+          restore-keys: unity2018-
+
+      - name: Build APK
+        env:
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          IMAGE=""
+          for t in ubuntu-2018.4.27f1-android-3 ubuntu-2018.4.27f1-android-2 ubuntu-2018.4.27f1-android-1 2018.4.27f1-android; do
+            if docker pull -q "unityci/editor:$t"; then IMAGE="unityci/editor:$t"; break; fi
+          done
+          [ -n "$IMAGE" ] || { echo "NO IMAGE for Unity 2018.4.27f1"; exit 1; }
+          echo "IMAGE: $IMAGE"
+
+          # If the old image has no licensing client, borrow it from a Unity 6 image
+          mkdir client
+          if ! docker run --rm "$IMAGE" sh -c 'find /opt/unity -name Unity.Licensing.Client | grep -q .'; then
+            echo "Old image has no licensing client, copying from Unity 6"
+            NEW=unityci/editor:ubuntu-6000.5.5f1-android-3
+            docker pull -q $NEW
+            id=$(docker create $NEW)
+            docker cp "$id:/opt/unity/Editor/Data/Resources/Licensing/Client/." client/
+            docker rm "$id" >/dev/null
+            docker rmi $NEW >/dev/null
+          fi
+
+          cat > unity.sh <<'SH'
+          export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
+          CLIENT=/work/client/Unity.Licensing.Client
+          [ -x "$CLIENT" ] || CLIENT=$(find /opt/unity -name Unity.Licensing.Client | head -n 1)
+          "$CLIENT" --activate-all --include-personal --username "$UNITY_EMAIL" --password "$UNITY_PASSWORD" || { echo "ACTIVATION FAILED"; exit 1; }
+          trap '"$CLIENT" --return-ulf || true; "$CLIENT" --deactivate-all --username "$UNITY_EMAIL" --password "$UNITY_PASSWORD" || true' EXIT
+          ls /root/.local/share/unity3d/Unity/*.ulf 2>/dev/null || echo "NOTE: no .ulf file after activation"
+          unity-editor -batchmode -nographics -quit -logFile /dev/stdout \
+            -projectPath /work/prepared -buildTarget Android -executeMethod CiBuild.Android
+          SH
+          docker run --rm -e UNITY_EMAIL -e UNITY_PASSWORD -v "$PWD:/work" "$IMAGE" bash /work/unity.sh 2>&1 | tee out/unity.log
+
+      - name: Show errors
+        if: failure()
+        run: grep -nE "error CS|ACTIVATION|NO IMAGE|No valid Unity|BuildFailedException|Error building" out/unity.log | head -n 60 || true
+
+      - name: Unlock files
+        if: always()
+        run: sudo chown -R "$USER" prepared out || true
+
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: prepared/Library
+          key: unity2018-${{ github.run_id }}
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: unity-log
+          path: out/unity.log
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GrannyMod-APK
+          path: out/GrannyMod.apk
+          retention-days: 3
+          if-no-files-found: error
