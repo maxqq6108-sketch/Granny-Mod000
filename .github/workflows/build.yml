@@ -51,6 +51,7 @@ jobs:
             "dependencies": {
               "com.unity.ugui": "2.0.0",
               "com.unity.modules.ai": "1.0.0",
+              "com.unity.modules.androidjni": "1.0.0",
               "com.unity.modules.animation": "1.0.0",
               "com.unity.modules.assetbundle": "1.0.0",
               "com.unity.modules.audio": "1.0.0",
@@ -181,6 +182,12 @@ jobs:
                   var target = NamedBuildTarget.Android;
                   PlayerSettings.SetApplicationIdentifier(target, "com.maxqq.grannymodedition");
                   PlayerSettings.productName = "Granny Mod Edition";
+                  PlayerSettings.Android.useCustomKeystore = true;
+                  PlayerSettings.Android.keystoreName = "/work/mod.keystore";
+                  PlayerSettings.Android.keystorePass = "grannymod";
+                  PlayerSettings.Android.keyaliasName = "mod";
+                  PlayerSettings.Android.keyaliasPass = "grannymod";
+                  PlayerSettings.Android.bundleVersionCode = int.Parse(Environment.GetEnvironmentVariable("BUILD_NUMBER"));
                   PlayerSettings.SetScriptingBackend(target, ScriptingImplementation.IL2CPP);
                   PlayerSettings.SetManagedStrippingLevel(target, ManagedStrippingLevel.Minimal);
                   PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARMv7 | AndroidArchitecture.ARM64;
@@ -237,6 +244,453 @@ jobs:
                   print('code fixed:', path)
           print('Old GUI elements converted:', total)
           PY
+          mkdir -p prepared/Assets/Plugins/Android
+          cat > prepared/Assets/Scripts/Mods/ModManager.cs <<'MODCS'
+          using System;
+          using System.Collections;
+          using System.Collections.Generic;
+          using System.IO;
+          using UnityEngine;
+          using UnityEngine.AI;
+          using UnityEngine.Networking;
+          using UnityEngine.SceneManagement;
+          using UnityEngine.UI;
+          
+          // Mod file: name.gmod (a ZIP archive) with mod.json, textures/*.png, sounds/*.wav
+          public class ModManager : MonoBehaviour
+          {
+              [Serializable]
+              class Info
+              {
+                  public string name, author, version, description;
+                  public float grannySpeed = 1f;
+                  public float grannyScale = 1f;
+                  public string fogColor, lightColor;
+                  public float fogDensity = 0.05f;
+              }
+          
+              string root, confirmDelete, message = "";
+              bool open, changed;
+              Vector2 scroll;
+              float mult = 1f, lastSet = -1f, baseSpeed, nextPoll;
+              NavMeshAgent granny;
+              readonly List<Action> undo = new List<Action>();
+          
+              [RuntimeInitializeOnLoadMethod]
+              static void Boot()
+              {
+                  var go = new GameObject("ModManager");
+                  DontDestroyOnLoad(go);
+                  go.AddComponent<ModManager>();
+              }
+          
+              void Awake()
+              {
+                  root = Path.Combine(Application.persistentDataPath, "Mods");
+                  Directory.CreateDirectory(root);
+                  SceneManager.sceneLoaded += OnScene;
+              }
+          
+              bool Enabled(string dir) { return !File.Exists(Path.Combine(dir, "disabled")); }
+          
+              static Info Read(string dir)
+              {
+                  try { return JsonUtility.FromJson<Info>(File.ReadAllText(Path.Combine(dir, "mod.json"))) ?? new Info(); }
+                  catch (Exception e) { Debug.LogWarning(dir + ": " + e.Message); return new Info(); }
+              }
+          
+              void OnScene(Scene s, LoadSceneMode m)
+              {
+                  open = false; mult = 1f; lastSet = -1f;
+                  foreach (var u in undo) u();
+                  undo.Clear();
+                  var ai = FindObjectOfType<EnemyAIGranny>();
+                  granny = ai ? ai.navComponent : null;
+                  StartCoroutine(Apply(ai ? ai.transform : null));
+              }
+          
+              IEnumerator Apply(Transform body)
+              {
+                  foreach (var dir in Directory.GetDirectories(root))
+                  {
+                      if (!Enabled(dir)) continue;
+                      var info = Read(dir);
+                      mult *= Mathf.Clamp(info.grannySpeed, 0.1f, 5f);
+                      if (body)
+                      {
+                          body.localScale *= Mathf.Clamp(info.grannyScale, 0.3f, 3f);
+                          Color c;
+                          if (!string.IsNullOrEmpty(info.fogColor) && ColorUtility.TryParseHtmlString(info.fogColor, out c))
+                          {
+                              RenderSettings.fog = true;
+                              RenderSettings.fogMode = FogMode.Exponential;
+                              RenderSettings.fogColor = c;
+                              RenderSettings.fogDensity = Mathf.Clamp(info.fogDensity, 0f, 0.5f);
+                          }
+                          if (!string.IsNullOrEmpty(info.lightColor) && ColorUtility.TryParseHtmlString(info.lightColor, out c))
+                          {
+                              RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Flat;
+                              RenderSettings.ambientLight = c;
+                          }
+                      }
+          
+                      var tex = Path.Combine(dir, "textures");
+                      if (Directory.Exists(tex))
+                          foreach (var file in Directory.GetFiles(tex, "*.png"))
+                          {
+                              var name = Path.GetFileNameWithoutExtension(file);
+                              var t = new Texture2D(2, 2);
+                              if (!t.LoadImage(File.ReadAllBytes(file))) continue;
+                              t.name = name;
+                              foreach (var mat in Resources.FindObjectsOfTypeAll<Material>())
+                                  if (mat.HasProperty("_MainTex") && mat.mainTexture && mat.mainTexture.name == name)
+                                  {
+                                      var m = mat;
+                                      var old = m.mainTexture;
+                                      undo.Add(() => m.mainTexture = old);
+                                      m.mainTexture = t;
+                                  }
+                              foreach (var img in Resources.FindObjectsOfTypeAll<Image>())
+                                  if (img.sprite && img.sprite.texture.name == name)
+                                      img.sprite = Sprite.Create(t, new Rect(0, 0, t.width, t.height), new Vector2(0.5f, 0.5f));
+                          }
+          
+                      var snd = Path.Combine(dir, "sounds");
+                      if (Directory.Exists(snd))
+                          foreach (var file in Directory.GetFiles(snd, "*.wav"))
+                          {
+                              var name = Path.GetFileNameWithoutExtension(file);
+                              using (var req = UnityWebRequestMultimedia.GetAudioClip(new Uri(file).AbsoluteUri, AudioType.WAV))
+                              {
+                                  yield return req.SendWebRequest();
+                                  if (!string.IsNullOrEmpty(req.error)) continue;
+                                  var clip = DownloadHandlerAudioClip.GetContent(req);
+                                  clip.name = name;
+                                  foreach (var a in Resources.FindObjectsOfTypeAll<AudioSource>())
+                                      if (a.clip && a.clip.name == name)
+                                      {
+                                          bool was = a.isPlaying;
+                                          a.clip = clip;
+                                          if (was) a.Play();
+                                      }
+                              }
+                          }
+                  }
+              }
+          
+              void Import()
+              {
+          #if UNITY_ANDROID && !UNITY_EDITOR
+                  using (var player = new AndroidJavaClass("com.unity3d.player.UnityPlayer"))
+                  using (var activity = player.GetStatic<AndroidJavaObject>("currentActivity"))
+                  using (var picker = new AndroidJavaClass("com.maxqq.grannymodedition.GmodPicker"))
+                      picker.CallStatic("pick", activity, root);
+          #endif
+              }
+          
+              void Update()
+              {
+                  if (!open) return;
+                  if (Input.touchCount == 1 && Input.GetTouch(0).phase == TouchPhase.Moved)
+                      scroll.y += Input.GetTouch(0).deltaPosition.y * 480f / Screen.height;
+          #if UNITY_ANDROID && !UNITY_EDITOR
+                  if (Time.unscaledTime < nextPoll) return;
+                  nextPoll = Time.unscaledTime + 0.3f;
+                  string result;
+                  using (var picker = new AndroidJavaClass("com.maxqq.grannymodedition.GmodPicker"))
+                      result = picker.CallStatic<string>("takeResult");
+                  if (string.IsNullOrEmpty(result)) return;
+                  if (result.StartsWith("OK:")) { message = "Мод добавлен: " + result.Substring(3); changed = true; }
+                  else if (result == "ERR:nomodjson") message = "В файле нет mod.json";
+                  else message = "Ошибка: " + result.Substring(4);
+          #endif
+              }
+          
+              void LateUpdate()
+              {
+                  if (!granny) return;
+                  if (!Mathf.Approximately(granny.speed, lastSet)) baseSpeed = granny.speed;
+                  granny.speed = lastSet = baseSpeed * mult;
+              }
+          
+              Font font; GUIStyle title, label, button; Texture2D dark, line, black, gray;
+          
+              static Texture2D Fill(float r, float g, float b, float a)
+              {
+                  var t = new Texture2D(1, 1); t.SetPixel(0, 0, new Color(r, g, b, a)); t.Apply(); return t;
+              }
+          
+              void Styles()
+              {
+                  if (!font)
+                  {
+                      var txt = FindObjectOfType<Text>();
+                      if (txt) font = txt.font;
+                  }
+                  if (button != null && button.font == font) return;
+                  dark = Fill(0.02f, 0.01f, 0.01f, 0.96f); line = Fill(0.35f, 0f, 0f, 1f);
+                  black = Fill(0f, 0f, 0f, 1f); gray = Fill(0.22f, 0.22f, 0.22f, 1f);
+                  title = new GUIStyle(GUI.skin.label) { font = font, fontSize = 42, alignment = TextAnchor.MiddleCenter };
+                  title.normal.textColor = new Color(0.75f, 0.02f, 0.02f);
+                  label = new GUIStyle(GUI.skin.label) { font = font, fontSize = 20, alignment = TextAnchor.MiddleLeft, wordWrap = true };
+                  label.normal.textColor = new Color(0.85f, 0.82f, 0.78f);
+                  button = new GUIStyle(GUI.skin.button) { font = font, fontSize = 24 };
+                  button.normal.background = button.hover.background = button.focused.background = black;
+                  button.active.background = gray;
+                  button.normal.textColor = button.hover.textColor = button.focused.textColor = new Color(0.9f, 0.9f, 0.9f);
+                  button.active.textColor = Color.white;
+              }
+          
+              void SetOpen(bool value)
+              {
+                  open = value;
+                  foreach (var r in FindObjectsOfType<GraphicRaycaster>()) r.enabled = !value;
+              }
+          
+              void OnGUI()
+              {
+                  if (SceneManager.GetActiveScene().name != "Menu") return;
+                  Styles();
+                  float k = Screen.height / 480f;
+                  GUI.matrix = Matrix4x4.Scale(new Vector3(k, k, 1));
+                  float w = Screen.width / k;
+                  GUI.depth = -1000;
+          
+                  if (!open)
+                  {
+                      if (GUI.Button(new Rect(w - 150, 14, 135, 50), "MODS", button)) SetOpen(true);
+                      return;
+                  }
+          
+                  GUI.DrawTexture(new Rect(0, 0, w, 480), dark);
+                  GUI.DrawTexture(new Rect(40, 68, w - 80, 3), line);
+                  GUI.Label(new Rect(0, 8, w, 58), "MODS", title);
+                  GUILayout.BeginArea(new Rect(40, 80, w - 80, 390));
+                  if (GUILayout.Button("+ ДОБАВИТЬ МОД", button, GUILayout.Height(48))) Import();
+                  if (message != "") GUILayout.Label(message, label);
+                  scroll = GUILayout.BeginScrollView(scroll);
+                  var dirs = Directory.GetDirectories(root);
+                  if (dirs.Length == 0) GUILayout.Label("Модов пока нет. Нажмите «Добавить мод» и выберите файл .gmod", label);
+                  foreach (var dir in dirs)
+                  {
+                      var info = Read(dir);
+                      var text = string.IsNullOrEmpty(info.name) ? Path.GetFileName(dir) : info.name;
+                      if (!string.IsNullOrEmpty(info.version)) text += " " + info.version;
+                      if (!string.IsNullOrEmpty(info.author)) text += " / " + info.author;
+                      if (!string.IsNullOrEmpty(info.description)) text += "\n" + info.description;
+                      GUILayout.BeginHorizontal();
+                      GUILayout.Label(text, label, GUILayout.MinHeight(46));
+                      bool on = Enabled(dir);
+                      if (GUILayout.Button(on ? "ВКЛ" : "ВЫКЛ", button, GUILayout.Width(100), GUILayout.Height(46)))
+                      {
+                          var flag = Path.Combine(dir, "disabled");
+                          if (on) File.WriteAllText(flag, ""); else File.Delete(flag);
+                          changed = true;
+                      }
+                      if (GUILayout.Button(confirmDelete == dir ? "ТОЧНО?" : "УДАЛИТЬ", button, GUILayout.Width(130), GUILayout.Height(46)))
+                      {
+                          if (confirmDelete == dir) { Directory.Delete(dir, true); changed = true; }
+                          else confirmDelete = dir;
+                      }
+                      GUILayout.EndHorizontal();
+                      GUILayout.Space(6);
+                  }
+                  GUILayout.EndScrollView();
+                  if (GUILayout.Button("НАЗАД", button, GUILayout.Height(48)))
+                  {
+                      SetOpen(false); confirmDelete = null; message = "";
+                      if (changed) { changed = false; SceneManager.LoadScene("Menu"); }
+                  }
+                  GUILayout.EndArea();
+              }
+          }
+          MODCS
+          cat > prepared/Assets/Plugins/Android/GmodPicker.java <<'JAVA'
+          package com.maxqq.grannymodedition;
+          
+          import android.app.Activity;
+          import android.app.Fragment;
+          import android.content.Intent;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.util.zip.ZipEntry;
+          import java.util.zip.ZipInputStream;
+          
+          @SuppressWarnings("deprecation")
+          public class GmodPicker extends Fragment {
+              private static volatile String result;
+              private static final long LIMIT = 200L * 1024 * 1024;
+          
+              public static String takeResult() {
+                  String r = result;
+                  result = null;
+                  return r;
+              }
+          
+              public static void pick(final Activity activity, final String modsDir) {
+                  activity.runOnUiThread(new Runnable() {
+                      public void run() {
+                          GmodPicker f = new GmodPicker();
+                          Bundle b = new Bundle();
+                          b.putString("mods", modsDir);
+                          f.setArguments(b);
+                          activity.getFragmentManager().beginTransaction().add(f, "gmod").commitAllowingStateLoss();
+                      }
+                  });
+              }
+          
+              @Override
+              public void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  if (state != null) return;
+                  try {
+                      Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                      i.addCategory(Intent.CATEGORY_OPENABLE);
+                      i.setType("*/*");
+                      startActivityForResult(i, 7301);
+                  } catch (Exception e) {
+                      result = "ERR:" + e.getMessage();
+                  }
+              }
+          
+              @Override
+              public void onActivityResult(int request, int code, Intent data) {
+                  final Activity activity = getActivity();
+                  final String mods = getArguments().getString("mods");
+                  getFragmentManager().beginTransaction().remove(this).commitAllowingStateLoss();
+                  if (request != 7301 || code != Activity.RESULT_OK || data == null || data.getData() == null) return;
+                  final Uri uri = data.getData();
+                  new Thread(new Runnable() {
+                      public void run() {
+                          try {
+                              String name = "mod";
+                              Cursor c = activity.getContentResolver().query(uri, new String[] { "_display_name" }, null, null, null);
+                              if (c != null) {
+                                  if (c.moveToFirst() && c.getString(0) != null) name = c.getString(0);
+                                  c.close();
+                              }
+                              InputStream in = activity.getContentResolver().openInputStream(uri);
+                              result = install(in, name, new File(mods));
+                          } catch (Exception e) {
+                              result = "ERR:" + e.getMessage();
+                          }
+                      }
+                  }).start();
+              }
+          
+              static String install(InputStream in, String fileName, File mods) throws IOException {
+                  File tmp = new File(mods.getParentFile(), "mod_tmp");
+                  delete(tmp);
+                  tmp.mkdirs();
+                  try {
+                      String base = tmp.getCanonicalPath() + File.separator;
+                      long total = 0;
+                      byte[] buf = new byte[65536];
+                      ZipInputStream zip = new ZipInputStream(in);
+                      try {
+                          ZipEntry e;
+                          while ((e = zip.getNextEntry()) != null) {
+                              File out = new File(tmp, e.getName());
+                              if (!out.getCanonicalPath().startsWith(base)) continue;
+                              if (e.isDirectory()) { out.mkdirs(); continue; }
+                              out.getParentFile().mkdirs();
+                              OutputStream os = new FileOutputStream(out);
+                              try {
+                                  int n;
+                                  while ((n = zip.read(buf)) > 0) {
+                                      total += n;
+                                      if (total > LIMIT) throw new IOException("mod is larger than 200 MB");
+                                      os.write(buf, 0, n);
+                                  }
+                              } finally {
+                                  os.close();
+                              }
+                          }
+                      } finally {
+                          zip.close();
+                      }
+                      File root = tmp;
+                      if (!new File(root, "mod.json").isFile()) {
+                          File[] list = tmp.listFiles();
+                          if (list != null)
+                              for (File d : list)
+                                  if (new File(d, "mod.json").isFile()) root = d;
+                      }
+                      if (!new File(root, "mod.json").isFile()) return "ERR:nomodjson";
+                      String name = fileName.replaceAll("(?i)\\.(gmod|zip)$", "").replaceAll("[\\\\/:*?\"<>|.]", "_").trim();
+                      if (name.length() == 0) name = "mod";
+                      mods.mkdirs();
+                      File target = new File(mods, name);
+                      delete(target);
+                      if (!root.renameTo(target)) throw new IOException("cannot save mod");
+                      return "OK:" + name;
+                  } finally {
+                      delete(tmp);
+                  }
+              }
+          
+              private static void delete(File f) {
+                  File[] list = f.listFiles();
+                  if (list != null) for (File c : list) delete(c);
+                  f.delete();
+              }
+          }
+          JAVA
+          # permanent test signing key, so new APKs install over old ones
+          base64 -d > mod.keystore <<'KEY'
+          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
+          4kwxNrpRm99qAgInEA==
+          KEY
           python3 convert.py
 
       - uses: actions/cache/restore@v4
@@ -258,7 +712,7 @@ jobs:
           unity-editor -batchmode -nographics -quit -accept-apiupdate -logFile /dev/stdout \
             -projectPath /work/prepared -buildTarget Android -executeMethod CiBuild.Android
           SH
-          docker run --rm -e UNITY_EMAIL -e UNITY_PASSWORD -v "$PWD:/work" unityci/editor:ubuntu-6000.5.5f1-android-3 bash /work/unity.sh 2>&1 | tee out/unity.log
+          docker run --rm -e BUILD_NUMBER="$GITHUB_RUN_NUMBER" -e UNITY_EMAIL -e UNITY_PASSWORD -v "$PWD:/work" unityci/editor:ubuntu-6000.5.5f1-android-3 bash /work/unity.sh 2>&1 | tee out/unity.log
 
       - name: Show errors
         if: failure()
