@@ -45,7 +45,7 @@ jobs:
           mv "$root" prepared
           # old DLLs and native libraries are not usable in Unity 6
           rm -rf prepared/Assets/Plugins prepared/Assets/Plugins.meta prepared/Assets/Editor prepared/Packages/packages-lock.json
-          mkdir -p prepared/Assets/Editor prepared/Assets/Compat out
+          mkdir -p prepared/Assets/Editor "prepared/Assets/Standard Assets/Compat" out
           cat > prepared/Packages/manifest.json <<'JSON'
           {
             "dependencies": {
@@ -82,7 +82,7 @@ jobs:
             }
           }
           JSON
-          cat > prepared/Assets/Compat/GUITexture.cs <<'CS'
+          cat > "prepared/Assets/Standard Assets/Compat/GUITexture.cs" <<'CS'
           using UnityEngine;
           
           public class GUITexture : MonoBehaviour
@@ -121,11 +121,11 @@ jobs:
               }
           }
           CS
-          cat > prepared/Assets/Compat/GUITexture.cs.meta <<'META'
+          cat > "prepared/Assets/Standard Assets/Compat/GUITexture.cs.meta" <<'META'
           fileFormatVersion: 2
           guid: a1b2c3d4e5f60718293a4b5c6d7e8f01
           META
-          cat > prepared/Assets/Compat/GUIText.cs <<'CS'
+          cat > "prepared/Assets/Standard Assets/Compat/GUIText.cs" <<'CS'
           using UnityEngine;
           
           public class GUIText : MonoBehaviour
@@ -156,16 +156,16 @@ jobs:
               }
           }
           CS
-          cat > prepared/Assets/Compat/GUIText.cs.meta <<'META'
+          cat > "prepared/Assets/Standard Assets/Compat/GUIText.cs.meta" <<'META'
           fileFormatVersion: 2
           guid: a1b2c3d4e5f60718293a4b5c6d7e8f02
           META
-          cat > prepared/Assets/Compat/Stubs.cs <<'CS'
+          cat > "prepared/Assets/Standard Assets/Compat/Stubs.cs" <<'CS'
           namespace UnityEngine.Advertisements { internal static class CompatStub { } }
           namespace UnityEngine.Purchasing { internal static class CompatStub { } }
           namespace UnityEngine.Purchasing.Extension { internal static class CompatStub { } }
           namespace UnityEngine.Purchasing.Security { internal static class CompatStub { } }
-          namespace UnityEngine.Store { internal static class CompatStub { } }
+          namespace UnityEngine.Store { public class AppInfo { public string clientId, clientKey, appId, appKey; public bool debug; } }
           CS
           cat > prepared/Assets/Editor/CiBuild.cs <<'CS'
           using System;
