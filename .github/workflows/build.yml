@@ -164,7 +164,7 @@ jobs:
           namespace UnityEngine.Advertisements { internal static class CompatStub { } }
           namespace UnityEngine.Purchasing { internal static class CompatStub { } }
           namespace UnityEngine.Purchasing.Extension { internal static class CompatStub { } }
-          namespace UnityEngine.Purchasing.Security { internal static class CompatStub { } }
+          namespace UnityEngine.Purchasing.Security { public class IAPSecurityException : System.Exception { } }
           namespace UnityEngine.Store { public class AppInfo { public string clientId, clientKey, appId, appKey; public bool debug; } }
           CS
           cat > prepared/Assets/Editor/CiBuild.cs <<'CS'
