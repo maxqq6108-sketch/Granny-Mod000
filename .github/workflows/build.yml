@@ -226,6 +226,15 @@ jobs:
                   open(path, 'wb').write(text.encode('utf-8', 'surrogateescape'))
                   print(path, 'converted:', changed, 'GUILayer removed:', len(layers))
               total += changed
+          # APIs that Unity 6 no longer accepts
+          for path in glob.glob('prepared/Assets/**/*.cs', recursive=True):
+              data = open(path, 'rb').read()
+              new = data.replace(b'GetInstanceID()', b'GetHashCode()')
+              new = re.sub(rb'([\w.]+\.GetComponent<ParticleSystem>\(\))\.enableEmission = (true|false);',
+                           rb'{ var emission = \1.emission; emission.enabled = \2; }', new)
+              if new != data:
+                  open(path, 'wb').write(new)
+                  print('code fixed:', path)
           print('Old GUI elements converted:', total)
           PY
           python3 convert.py
