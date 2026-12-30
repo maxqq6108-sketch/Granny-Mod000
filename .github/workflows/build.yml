@@ -182,11 +182,17 @@ jobs:
                   var target = NamedBuildTarget.Android;
                   PlayerSettings.SetApplicationIdentifier(target, "com.maxqq.grannymodedition");
                   PlayerSettings.productName = "Granny Mod Edition";
-                  PlayerSettings.Android.useCustomKeystore = true;
-                  PlayerSettings.Android.keystoreName = "/work/mod.keystore";
-                  PlayerSettings.Android.keystorePass = "grannymod";
-                  PlayerSettings.Android.keyaliasName = "mod";
-                  PlayerSettings.Android.keyaliasPass = "grannymod";
+                  var keystore = System.IO.Path.GetFullPath("mod.keystore");
+                  var hasKey = System.IO.File.Exists(keystore);
+                  Console.WriteLine("Signing key " + keystore + " found: " + hasKey);
+                  PlayerSettings.Android.useCustomKeystore = hasKey;
+                  if (hasKey)
+                  {
+                      PlayerSettings.Android.keystoreName = keystore;
+                      PlayerSettings.Android.keystorePass = "android";
+                      PlayerSettings.Android.keyaliasName = "androiddebugkey";
+                      PlayerSettings.Android.keyaliasPass = "android";
+                  }
                   PlayerSettings.Android.bundleVersionCode = int.Parse(Environment.GetEnvironmentVariable("BUILD_NUMBER"));
                   PlayerSettings.SetScriptingBackend(target, ScriptingImplementation.IL2CPP);
                   PlayerSettings.SetManagedStrippingLevel(target, ManagedStrippingLevel.Minimal);
@@ -194,6 +200,11 @@ jobs:
           
                   var scenes = EditorBuildSettings.scenes.Where(s => s.enabled).Select(s => s.path).ToArray();
                   var report = BuildPipeline.BuildPlayer(scenes, "/work/out/GrannyMod.apk", BuildTarget.Android, BuildOptions.None);
+                  if (report.summary.result != BuildResult.Succeeded && PlayerSettings.Android.useCustomKeystore)
+                  {
+                      PlayerSettings.Android.useCustomKeystore = false;
+                      report = BuildPipeline.BuildPlayer(scenes, "/work/out/GrannyMod.apk", BuildTarget.Android, BuildOptions.None);
+                  }
                   Console.WriteLine("Build result: " + report.summary.result);
                   EditorApplication.Exit(report.summary.result == BuildResult.Succeeded ? 0 : 1);
               }
@@ -242,6 +253,12 @@ jobs:
               if new != data:
                   open(path, 'wb').write(new)
                   print('code fixed:', path)
+          # faster walking while crouched
+          path = 'prepared/Assets/Scripts/playerCrawl.cs'
+          code = open(path, 'rb').read()
+          code, n = re.subn(rb'(forwardSpeed|backwardSpeed|sidestepSpeed) = 1f;', rb'\1 = 2.4f;', code)
+          open(path, 'wb').write(code)
+          print('crouch speed changed:', n)
           print('Old GUI elements converted:', total)
           PY
           mkdir -p prepared/Assets/Plugins/Android
@@ -265,15 +282,18 @@ jobs:
                   public string name, author, version, description;
                   public float grannySpeed = 1f;
                   public float grannyScale = 1f;
-                  public string fogColor, lightColor;
+                  public string fogColor, lightColor, grannyShader, shaderColor;
                   public float fogDensity = 0.05f;
               }
           
               string root, confirmDelete, message = "";
               bool open, changed;
               Vector2 scroll;
-              float mult = 1f, lastSet = -1f, baseSpeed, nextPoll;
-              NavMeshAgent granny;
+              float mult = 1f, nextPoll, volume = 1f, sensitivity = 150f;
+              readonly List<NavMeshAgent> agents = new List<NavMeshAgent>();
+              readonly List<float> baseSpeeds = new List<float>(), lastSpeeds = new List<float>();
+              clickOptionButtonIG pause;
+              GUIStyle slider, thumb;
               readonly List<Action> undo = new List<Action>();
           
               [RuntimeInitializeOnLoadMethod]
@@ -299,26 +319,88 @@ jobs:
                   catch (Exception e) { Debug.LogWarning(dir + ": " + e.Message); return new Info(); }
               }
           
-              void OnScene(Scene s, LoadSceneMode m)
+              static List<T> InScene<T>() where T : Component
               {
-                  open = false; mult = 1f; lastSet = -1f;
-                  foreach (var u in undo) u();
-                  undo.Clear();
-                  var ai = FindObjectOfType<EnemyAIGranny>();
-                  granny = ai ? ai.navComponent : null;
-                  StartCoroutine(Apply(ai ? ai.transform : null));
+                  var list = new List<T>();
+                  foreach (var c in Resources.FindObjectsOfTypeAll<T>())
+                      if (c.gameObject.scene.IsValid()) list.Add(c);
+                  return list;
               }
           
-              IEnumerator Apply(Transform body)
+              void OnScene(Scene s, LoadSceneMode m)
+              {
+                  open = false; mult = 1f; pause = null;
+                  agents.Clear(); baseSpeeds.Clear(); lastSpeeds.Clear();
+                  foreach (var u in undo) u();
+                  undo.Clear();
+          
+                  var grannies = InScene<EnemyAIGranny>();
+                  foreach (var ai in grannies)
+                      if (ai.navComponent && !agents.Contains(ai.navComponent))
+                      {
+                          agents.Add(ai.navComponent);
+                          baseSpeeds.Add(ai.navComponent.speed);
+                          lastSpeeds.Add(-1f);
+                      }
+          
+                  volume = PlayerPrefs.GetFloat("modVolume", 1f);
+                  int saved = PlayerPrefs.GetInt("slideData");
+                  sensitivity = saved == 0 ? 150f : saved;
+                  var buttons = InScene<clickOptionButtonIG>();
+                  if (buttons.Count > 0) pause = buttons[0];
+                  foreach (var old in InScene<SensitivitySlider>()) old.enabled = false; // replaced by our sliders
+                  ApplySensitivity();
+          
+                  StartCoroutine(Apply(grannies));
+              }
+          
+              void ApplySensitivity()
+              {
+                  foreach (var cam in InScene<CameraFollowExample>())
+                  {
+                      if (!cam.senseHolder) continue;
+                      var data = cam.senseHolder.GetComponent<saveSensitivityData>();
+                      if (!data) data = cam.senseHolder.AddComponent<saveSensitivityData>();
+                      data.sliderValue = sensitivity;
+                  }
+              }
+          
+              static void Effect(Transform body, Info info)
+              {
+                  if (string.IsNullOrEmpty(info.grannyShader)) return;
+                  var kind = info.grannyShader.ToLowerInvariant();
+                  int mode = kind == "glow" ? 1 : kind == "rainbow" ? 2 : kind == "negative" ? 3 : kind == "shadow" ? 4 : kind == "ghost" ? 5 : 0;
+                  if (mode == 0) return;
+                  var shader = Resources.Load<Shader>(mode == 5 ? "ModShaders/GrannyGhost" : "ModShaders/GrannyFx");
+                  if (!shader) return;
+                  Color color;
+                  if (string.IsNullOrEmpty(info.shaderColor) || !ColorUtility.TryParseHtmlString(info.shaderColor, out color)) color = Color.red;
+                  var skins = body.GetComponentsInChildren<SkinnedMeshRenderer>(true);
+                  if (skins.Length == 0 && body.parent) skins = body.parent.GetComponentsInChildren<SkinnedMeshRenderer>(true);
+                  foreach (var skin in skins)
+                      foreach (var mat in skin.materials)
+                      {
+                          mat.shader = shader;
+                          mat.SetColor("_Color", color);
+                          mat.SetFloat("_Mode", mode);
+                      }
+              }
+          
+              IEnumerator Apply(List<EnemyAIGranny> grannies)
               {
                   foreach (var dir in Directory.GetDirectories(root))
                   {
                       if (!Enabled(dir)) continue;
                       var info = Read(dir);
                       mult *= Mathf.Clamp(info.grannySpeed, 0.1f, 5f);
-                      if (body)
+                      foreach (var ai in grannies)
                       {
+                          var body = ai.transform;
                           body.localScale *= Mathf.Clamp(info.grannyScale, 0.3f, 3f);
+                          Effect(body, info);
+                      }
+                      if (grannies.Count > 0)
+                      {
                           Color c;
                           if (!string.IsNullOrEmpty(info.fogColor) && ColorUtility.TryParseHtmlString(info.fogColor, out c))
                           {
@@ -408,9 +490,49 @@ jobs:
           
               void LateUpdate()
               {
-                  if (!granny) return;
-                  if (!Mathf.Approximately(granny.speed, lastSet)) baseSpeed = granny.speed;
-                  granny.speed = lastSet = baseSpeed * mult;
+                  AudioListener.volume = volume;
+                  for (int i = 0; i < agents.Count; i++)
+                  {
+                      var agent = agents[i];
+                      if (!agent) continue;
+                      if (!Mathf.Approximately(agent.speed, lastSpeeds[i])) baseSpeeds[i] = agent.speed;
+                      agent.speed = lastSpeeds[i] = baseSpeeds[i] * mult;
+                  }
+              }
+          
+              void PauseSliders()
+              {
+                  if (!pause || !pause.optionMenu || !pause.optionMenu.activeInHierarchy) return;
+                  Styles();
+                  if (slider == null)
+                  {
+                      slider = new GUIStyle { fixedHeight = 30 };
+                      slider.normal.background = black;
+                      thumb = new GUIStyle { fixedHeight = 30, fixedWidth = 34 };
+                      thumb.normal.background = thumb.active.background = line;
+                  }
+                  float k = Screen.height / 480f;
+                  GUI.matrix = Matrix4x4.Scale(new Vector3(k, k, 1));
+                  float x = Screen.width / k / 2f - 170f;
+                  GUI.depth = -1000;
+                  GUI.Box(new Rect(x - 15, 165, 370, 150), GUIContent.none);
+          
+                  GUI.Label(new Rect(x, 170, 340, 30), "Чувствительность: " + Mathf.RoundToInt(sensitivity), label);
+                  float s = GUI.HorizontalSlider(new Rect(x, 202, 340, 30), sensitivity, 30f, 600f, slider, thumb);
+                  if (!Mathf.Approximately(s, sensitivity))
+                  {
+                      sensitivity = s;
+                      PlayerPrefs.SetInt("slideData", Mathf.RoundToInt(s));
+                      ApplySensitivity();
+                  }
+          
+                  GUI.Label(new Rect(x, 238, 340, 30), "Громкость: " + Mathf.RoundToInt(volume * 100) + "%", label);
+                  float v = GUI.HorizontalSlider(new Rect(x, 270, 340, 30), volume, 0f, 1f, slider, thumb);
+                  if (!Mathf.Approximately(v, volume))
+                  {
+                      volume = v;
+                      PlayerPrefs.SetFloat("modVolume", v);
+                  }
               }
           
               Font font; GUIStyle title, label, button; Texture2D dark, line, black, gray;
@@ -449,6 +571,7 @@ jobs:
           
               void OnGUI()
               {
+                  PauseSliders();
                   if (SceneManager.GetActiveScene().name != "Menu") return;
                   Styles();
                   float k = Screen.height / 480f;
@@ -643,54 +766,118 @@ jobs:
           }
           JAVA
           # permanent test signing key, so new APKs install over old ones
+          mkdir -p prepared/Assets/Resources/ModShaders
+          cat > prepared/Assets/Resources/ModShaders/GrannyFx.shader <<'SHADER'
+          Shader "Mod/GrannyFx"
+          {
+              Properties
+              {
+                  _MainTex ("Texture", 2D) = "white" {}
+                  _Color ("Color", Color) = (1,0,0,1)
+                  _Mode ("Mode", Float) = 1
+              }
+              SubShader
+              {
+                  Tags { "RenderType" = "Opaque" }
+                  CGPROGRAM
+                  #pragma surface surf Lambert
+                  #pragma target 3.0
+                  sampler2D _MainTex;
+                  fixed4 _Color;
+                  float _Mode;
+                  struct Input { float2 uv_MainTex; float3 viewDir; };
+                  void surf (Input IN, inout SurfaceOutput o)
+                  {
+                      fixed4 c = tex2D(_MainTex, IN.uv_MainTex);
+                      float rim = 1.0 - saturate(dot(normalize(IN.viewDir), o.Normal));
+                      o.Albedo = c.rgb;
+                      o.Alpha = 1;
+                      if (_Mode < 1.5) o.Emission = _Color.rgb * rim * rim * 2.0;
+                      else if (_Mode < 2.5) o.Emission = (0.5 + 0.5 * cos(_Time.y * 3.0 + float3(0, 2.1, 4.2))) * 0.4;
+                      else if (_Mode < 3.5) { o.Albedo = 1.0 - c.rgb; o.Emission = o.Albedo * 0.3; }
+                      else { o.Albedo = c.rgb * 0.05; o.Emission = _Color.rgb * rim * rim * rim; }
+                  }
+                  ENDCG
+              }
+              FallBack "Diffuse"
+          }
+          SHADER
+          cat > prepared/Assets/Resources/ModShaders/GrannyGhost.shader <<'SHADER'
+          Shader "Mod/GrannyGhost"
+          {
+              Properties
+              {
+                  _MainTex ("Texture", 2D) = "white" {}
+                  _Color ("Color", Color) = (1,0,0,1)
+              }
+              SubShader
+              {
+                  Tags { "Queue" = "Transparent" "RenderType" = "Transparent" }
+                  CGPROGRAM
+                  #pragma surface surf Lambert alpha:fade
+                  sampler2D _MainTex;
+                  fixed4 _Color;
+                  struct Input { float2 uv_MainTex; };
+                  void surf (Input IN, inout SurfaceOutput o)
+                  {
+                      fixed4 c = tex2D(_MainTex, IN.uv_MainTex);
+                      o.Albedo = c.rgb;
+                      o.Emission = _Color.rgb * 0.25;
+                      o.Alpha = 0.35;
+                  }
+                  ENDCG
+              }
+          }
+          SHADER
           base64 -d > mod.keystore <<'KEY'
-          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
-          4kwxNrpRm99qAgInEA==
+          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
           KEY
+          cp mod.keystore prepared/mod.keystore
           python3 convert.py
 
       - uses: actions/cache/restore@v4
@@ -709,6 +896,7 @@ jobs:
           CLIENT=/opt/unity/Editor/Data/Resources/Licensing/Client/Unity.Licensing.Client
           "$CLIENT" --activate-all --include-personal --username "$UNITY_EMAIL" --password "$UNITY_PASSWORD" || { echo "ACTIVATION FAILED"; exit 1; }
           trap '"$CLIENT" --deactivate-all --username "$UNITY_EMAIL" --password "$UNITY_PASSWORD" || true' EXIT
+          mkdir -p /root/.android && cp /work/mod.keystore /root/.android/debug.keystore
           unity-editor -batchmode -nographics -quit -accept-apiupdate -logFile /dev/stdout \
             -projectPath /work/prepared -buildTarget Android -executeMethod CiBuild.Android
           SH
